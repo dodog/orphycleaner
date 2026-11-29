@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-__version__ = "2.0.1"
+__version__ = "2.1.0"
 ##
 #     Project: OrphyCleaner GUI - Orphaned Config Folder Cleaner
 # Description: Scans your home directory for orphaned config folders
@@ -8,7 +8,7 @@ __version__ = "2.0.1"
 #         Web: https://github.com/dodog/orphycleaner
 #
 # Scans your home directory for config folders that may belong to uninstalled or unused applications.
-# Matches against installed packages (pacman), Flatpak apps, desktop files, AppImages, and executables.
+# Matches against installed packages (pacman, dpkg or rpm), Flatpak apps, desktop files, AppImages, and executables.
 # Categorizes folders as Installed, Maybe Installed, or Orphaned.
 #
 # WARNING: Not 100% guaranteed - backup and verify before deleting folders.
@@ -37,6 +37,7 @@ import subprocess
 import shutil
 import json
 import re
+import shlex
 import time
 import threading
 
@@ -49,7 +50,7 @@ if sys.version_info < (3, 9):
     sys.exit(1)
 
 if "Linux" not in platform.system():
-    print("Warning: This application was designed for Linux (Manjaro/Arch).")
+    print("Warning: This application was designed for Linux.")
     print("It may not work correctly on your system.\n")
 
 try:
@@ -59,8 +60,25 @@ try:
     from gi.repository import Gtk, Adw, GLib, Gio, GObject, Gdk
 except (ModuleNotFoundError, ImportError, ValueError):
     print("Error: GTK4 / libadwaita (PyGObject) is not installed or configured on your system.")
-    print("On Manjaro/Arch, install it with:")
-    print("    sudo pacman -S python-gobject gtk4 libadwaita")
+    _hints = {
+        "pacman": "sudo pacman -S python-gobject gtk4 libadwaita",
+        "apt": "sudo apt install python3-gi gir1.2-gtk-4.0 gir1.2-adw-1",
+        "dnf": "sudo dnf install python3-gobject gtk4 libadwaita",
+        "zypper": "sudo zypper install python3-gobject typelib-1_0-Gtk-4_0 typelib-1_0-Adw-1",
+    }
+    _found = [cmd for cmd in _hints if shutil.which(cmd)]
+    if _found:
+        print("Install it with:")
+        for cmd in _found:
+            print(f"    {_hints[cmd]}")
+    else:
+        print("Install PyGObject, GTK 4 and libadwaita with your package manager.")
+    print("(libadwaita 1.5 or newer is required.)")
+    sys.exit(1)
+
+if not hasattr(Adw, "AlertDialog"):      # added in libadwaita 1.5
+    print("Error: libadwaita 1.5 or newer is required "
+          f"(found {Adw.get_major_version()}.{Adw.get_minor_version()}).")
     sys.exit(1)
 
 # =========================================================
@@ -71,13 +89,20 @@ APP_ID = "sk.mayday.OrphyCleaner"
 
 CACHE_FILE    = os.path.join(HOME, ".cache", "orphycleaner", "orphycleaner_pkg_cache.json")
 KEPT_FILE     = os.path.join(HOME, ".local", "share", "orphycleaner", "kept_folders.txt")
+DESCRIPTION_CACHE_VERSION = 3   # bump when the lookup logic changes: old entries may be wrong
 SETTINGS_FILE = os.path.join(HOME, ".local", "share", "orphycleaner", "settings.json")
+CONFIG_FILE   = os.path.join(HOME, ".local", "share", "orphycleaner", "config.json")
+
+FLATPAK_DATA_DIR = os.path.join(HOME, ".var", "app")
+SNAP_DATA_DIR = os.path.join(HOME, "snap")
 
 SUBPROCESS_ENV = os.environ.copy()
 SUBPROCESS_ENV["LANG"] = "C"
 SUBPROCESS_ENV["LC_ALL"] = "C"
 
-IGNORED_FOLDERS = [
+# Built-in ignore list. Entries can be switched off in Settings; your own
+# entries live in config.json.
+DEFAULT_IGNORED_FOLDERS = [
     f"{HOME}/.local/share/applications",
     f"{HOME}/.local/share/backgrounds",
     f"{HOME}/.local/share/keyrings",
@@ -87,12 +112,21 @@ IGNORED_FOLDERS = [
     f"{HOME}/.local/share/gvfs-metadata",
     f"{HOME}/.local/share/mime",
     f"{HOME}/.local/share/fonts",
+    f"{HOME}/.local/share/icons",
+    f"{HOME}/.local/share/desktop-directories",
+    f"{HOME}/.local/share/flatpak",       # Flatpak user installation
+    f"{HOME}/.local/share/containers",    # Podman / container storage
+    f"{HOME}/.local/share/icc",           # colour profiles (colord)
+    f"{HOME}/.config/kdedefaults",              # KDE Plasma defaults
+    f"{HOME}/.local/share/libkunitconversion",  # KDE unit conversion library
+    f"{HOME}/.config/caja",                     # created by default on Linux Mint
+    f"{HOME}/.config/menus",
+    f"{HOME}/.local/share/themes",
     f"{HOME}/.cache",
     f"{HOME}/.mozilla/cache",
     f"{HOME}/.thumbnails",
     f"{HOME}/.npm",
     f"{HOME}/.themes",
-    f"{HOME}/.var/app",
     f"{HOME}/.pki",
     f"{HOME}/.fonts",
     f"{HOME}/.Templates",
@@ -105,34 +139,29 @@ IGNORED_FOLDERS = [
     f"{HOME}/.config/autostart",
 ]
 
-ALIAS_MAP = {
+# Built-in aliases (folder name -> package/command name). Can be switched off
+# in Settings; your own aliases live in config.json.
+DEFAULT_ALIASES = {
     ".audacity-data": "audacity",
     ".SynologyDrive": "synology-drive",
     "Code - OSS": "code-oss",
     ".eID_klient": "eidklient",
     ".mozilla": "mozilla",
+    "mozilla": "firefox",     # Firefox 147+ keeps its profile in ~/.config/mozilla
 }
 
 # Category labels mapped to GTK4/libadwaita's built-in semantic CSS
 # classes instead of hardcoded hex colors. These automatically switch
 # with the system light/dark theme (Adwaita / Adwaita-dark).
 CATEGORY_STYLES = {
-    "Installed (package match)": "success",
-    "Installed (executable found)": "success",
-    "Installed (Flatpak)": "success",
-    "Installed (desktop file match)": "success",
-    "Installed (AppImage)": "success",
-    "Maybe Installed (partial package match)": "warning",
+    "Installed": "success",
+    "Maybe Installed": "warning",
     "Orphaned": "error",
     "Kept": "accent",
 }
 CATEGORY_ICONS = {
-    "Installed (package match)": "package-x-generic-symbolic",
-    "Installed (executable found)": "system-run-symbolic",
-    "Installed (Flatpak)": "application-x-addon-symbolic",
-    "Installed (desktop file match)": "application-x-executable-symbolic",
-    "Installed (AppImage)": "drive-removable-media-symbolic",
-    "Maybe Installed (partial package match)": "dialog-question-symbolic",
+    "Installed": "package-x-generic-symbolic",
+    "Maybe Installed": "dialog-question-symbolic",
     "Orphaned": "user-trash-symbolic",
     "Kept": "starred-symbolic",
 }
@@ -147,19 +176,327 @@ def normalize(name):
     return name.lower().replace(' ', '-').replace('_', '-').replace('.', '-')
 
 
+# ---------------------------------------------------------
+# User configuration (config.json): ignore list and aliases
+# ---------------------------------------------------------
+# Never offered for deletion, whatever the user configures.
+PROTECTED_FOLDERS = [
+    f"{HOME}/.ssh",
+    f"{HOME}/.gnupg",
+    f"{HOME}/.password-store",
+    f"{HOME}/.config/dconf",
+    f"{HOME}/.local/share/keyrings",
+]
+
+
+def collapse_home(path):
+    """/home/me/x -> ~/x (for display and for config.json)."""
+    if path == HOME or path.startswith(HOME + "/"):
+        return "~" + path[len(HOME):]
+    return path
+
+
+def expand_home(path):
+    return os.path.normpath(os.path.expanduser(path.strip()))
+
+
+class Config:
+    """User-defined lists, stored in config.json and edited in Settings.
+
+    {
+      "ignored_folders":  ["~/.config/some-app"],   # skipped by the scan
+      "disabled_ignores": ["~/.config/pulse"],      # built-in entries switched off
+      "aliases":          {".some-dir": "package"}, # folder name -> package/command
+      "disabled_aliases": [".mozilla"]              # built-in aliases switched off
+    }
+    """
+
+    def __init__(self):
+        self.load_error = None
+        self.load()
+
+    @staticmethod
+    def _str_list(value, convert=lambda s: s):
+        result = []
+        if isinstance(value, list):
+            for item in value:
+                if isinstance(item, str) and item.strip():
+                    item = convert(item)
+                    if item not in result:
+                        result.append(item)
+        return result
+
+    def load(self):
+        self.ignored_folders = []
+        self.disabled_ignores = []
+        self.aliases = {}
+        self.disabled_aliases = []
+        self.load_error = None
+        try:
+            if os.path.exists(CONFIG_FILE):
+                with open(CONFIG_FILE, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                if not isinstance(data, dict):
+                    raise ValueError("the top level must be a JSON object")
+                self.ignored_folders = self._str_list(data.get("ignored_folders"), expand_home)
+                self.disabled_ignores = self._str_list(data.get("disabled_ignores"), expand_home)
+                self.disabled_aliases = self._str_list(data.get("disabled_aliases"), str.strip)
+                aliases = data.get("aliases")
+                if isinstance(aliases, dict):
+                    self.aliases = {
+                        k.strip(): v.strip() for k, v in aliases.items()
+                        if isinstance(k, str) and isinstance(v, str) and k.strip() and v.strip()
+                    }
+        except (ValueError, OSError) as e:
+            # Keep the broken file so a later save cannot silently overwrite it.
+            self.load_error = str(e)
+            try:
+                os.replace(CONFIG_FILE, CONFIG_FILE + ".broken")
+            except OSError:
+                pass
+        self.rebuild()
+
+    def save(self):
+        data = {
+            "ignored_folders": [collapse_home(p) for p in self.ignored_folders],
+            "disabled_ignores": [collapse_home(p) for p in self.disabled_ignores],
+            "aliases": dict(self.aliases),
+            "disabled_aliases": list(self.disabled_aliases),
+        }
+        os.makedirs(os.path.dirname(CONFIG_FILE), exist_ok=True)
+        tmp = CONFIG_FILE + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(data, f, indent=2, ensure_ascii=False)
+            f.write("\n")
+        os.replace(tmp, CONFIG_FILE)
+        self.rebuild()
+
+    def rebuild(self):
+        """Merge built-in and user entries into the lists the scan uses."""
+        off = set(self.disabled_ignores)
+        self.ignored_paths = (
+            [p for p in DEFAULT_IGNORED_FOLDERS if p not in off]
+            + self.ignored_folders + PROTECTED_FOLDERS
+        )
+        off_aliases = set(self.disabled_aliases)
+        alias_map = {k: v for k, v in DEFAULT_ALIASES.items() if k not in off_aliases}
+        alias_map.update({k: normalize(v) for k, v in self.aliases.items()})
+        self.alias_map = alias_map
+
+
+CONFIG = Config()
+
+
 def is_ignored(folder):
-    return any(folder == ignored or folder.startswith(ignored + "/") for ignored in IGNORED_FOLDERS)
+    return any(folder == p or folder.startswith(p + "/") for p in CONFIG.ignored_paths)
 
 
-def get_installed_packages():
+# ---------------------------------------------------------
+# Package manager backends
+# ---------------------------------------------------------
+def run_cmd(cmd, timeout=5):
+    """Run a command and return its stripped stdout, or "" on any failure."""
     try:
-        result = subprocess.run(["pacman", "-Qq"], stdout=subprocess.PIPE, text=True, check=True, env=SUBPROCESS_ENV)
-        return {normalize(pkg) for pkg in result.stdout.splitlines()}
-    except (subprocess.CalledProcessError, FileNotFoundError):
+        result = subprocess.run(
+            cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            text=True, timeout=timeout, env=SUBPROCESS_ENV
+        )
+        return result.stdout.strip()
+    except Exception:
+        return ""
+
+
+def parse_field_description(text, fields=("description", "popis")):
+    """Return the value of the first 'Label : value' line whose label matches."""
+    if not text:
+        return None
+    for line in text.splitlines():
+        if ":" in line and not line.startswith((" ", "\t")):
+            label, val = line.split(":", 1)
+            lab = label.strip().lower()
+            if "md5" in lab:
+                continue
+            if any(f in lab for f in fields) and val.strip():
+                return val.strip()
+    return None
+
+
+def parse_pacman_ss(text, wanted_name):
+    """Extract the description line from `pacman -Ss` output."""
+    if not text:
+        return None
+    lines = text.splitlines()
+    wanted_name = wanted_name.strip().lower()
+    for i, line in enumerate(lines):
+        line = line.strip("\n")
+        if not line or line.startswith("==>") or "matches found" in line.lower():
+            continue
+        if re.search(r"/" + re.escape(wanted_name) + r"\b", line.lower()):
+            if i + 1 < len(lines):
+                nxt = lines[i + 1]
+                if nxt.startswith("    ") or nxt.startswith("\t"):
+                    return nxt.strip()
+    for line in lines:
+        if line.startswith("    ") or line.startswith("\t"):
+            val = line.strip()
+            if val and "matches found" not in val.lower():
+                return val
+    return None
+
+
+class PackageBackend:
+    """Base class: knows how to list installed packages and describe one.
+
+    To support another package manager, subclass this, set `name` and
+    `command`, implement the two methods and add the class to BACKENDS.
+    """
+    name = "none"
+    command = None
+
+    def list_installed(self):
+        """Return the set of installed package names (raw, not normalized)."""
         return set()
+
+    def describe(self, name):
+        """Return a one-line description for a package name, or None."""
+        return None
+
+    def owns(self, path):
+        """True/False if some package owns this path, None if unknown."""
+        return None
+
+    def owner(self, path):
+        """Name of the package that owns this file, or None."""
+        return None
+
+
+class PacmanBackend(PackageBackend):
+    """Arch, Manjaro, EndeavourOS, ... (AUR packages are included in -Qq)."""
+    name = "pacman"
+    command = "pacman"
+
+    def list_installed(self):
+        return set(run_cmd(["pacman", "-Qq"], timeout=30).splitlines())
+
+    def owns(self, path):
+        return bool(run_cmd(["pacman", "-Qqo", path], timeout=5))
+
+    def owner(self, path):
+        out = run_cmd(["pacman", "-Qqo", path], timeout=5)
+        return out.splitlines()[0].strip() if out else None
+
+    def describe(self, name):
+        desc = parse_field_description(run_cmd(["pacman", "-Qi", name], timeout=2))
+        if desc:
+            return desc
+        desc = parse_field_description(run_cmd(["pacman", "-Si", name], timeout=8))
+        if desc:
+            return desc
+        return parse_pacman_ss(run_cmd(["pacman", "-Ss", f"^{name}$"], timeout=8), name)
+
+
+class DpkgBackend(PackageBackend):
+    """Debian, Ubuntu, Linux Mint, Pop!_OS, ..."""
+    name = "dpkg"
+    command = "dpkg-query"
+
+    def list_installed(self):
+        # Only packages in state "installed": removed-but-not-purged packages
+        # ("rc", config files left behind) must not count as installed.
+        out = run_cmd(["dpkg-query", "-W", r"-f=${db:Status-Status} ${Package}\n"], timeout=30)
+        pkgs = set()
+        for line in out.splitlines():
+            status, _, pkg = line.partition(" ")
+            if status == "installed" and pkg:
+                pkgs.add(pkg.strip())
+        return pkgs
+
+    def owns(self, path):
+        return bool(run_cmd(["dpkg-query", "-S", path], timeout=5))
+
+    def owner(self, path):
+        for line in run_cmd(["dpkg-query", "-S", path], timeout=5).splitlines():
+            if line.startswith("diversion"):
+                continue
+            head = line.rsplit(": ", 1)[0]          # "pkg1, pkg2:arch: /path"
+            return head.split(",")[0].split(":")[0].strip() or None
+        return None
+
+    def describe(self, name):
+        # Folder names like ".mozilla" are not package names, and apt-cache would
+        # treat them as regular expressions and return an unrelated package.
+        if not re.fullmatch(r"[a-z0-9][a-z0-9+.\-]+", name):
+            return None
+        # dpkg database (installed packages and ones with leftover config)
+        for fmt in (r"-f=${binary:Synopsis}", r"-f=${binary:Summary}", r"-f=${Description}"):
+            out = run_cmd(["dpkg-query", "-W", fmt, name], timeout=3)
+            line = out.splitlines()[0].strip() if out else ""
+            if line == "(no description available)":
+                break               # dpkg knows the name but not the package: ask APT
+            if line:
+                return line
+        # not installed: ask the APT cache
+        return self._apt_description(
+            run_cmd(["apt-cache", "show", "--no-all-versions", name], timeout=8), name)
+
+    @staticmethod
+    def _apt_description(text, name):
+        """Description of exactly this package from `apt-cache show` output."""
+        for stanza in (text or "").split("\n\n"):
+            fields = {}
+            for line in stanza.splitlines():
+                if line and not line.startswith((" ", "\t")) and ":" in line:
+                    key, _, val = line.partition(":")
+                    fields.setdefault(key.strip().lower(), val.strip())
+            if fields.get("package") == name:
+                desc = fields.get("description") or fields.get("description-en")
+                if desc:
+                    return desc
+        return None
+
+
+class RpmBackend(PackageBackend):
+    """Fedora, RHEL and derivatives, openSUSE."""
+    name = "rpm"
+    command = "rpm"
+
+    def list_installed(self):
+        return set(run_cmd(["rpm", "-qa", "--qf", "%{NAME}\\n"], timeout=60).splitlines())
+
+    def owns(self, path):
+        out = run_cmd(["rpm", "-qf", path], timeout=5)
+        return bool(out) and "not owned" not in out
+
+    def owner(self, path):
+        out = run_cmd(["rpm", "-qf", "--qf", "%{NAME}\\n", path], timeout=5)
+        return out.splitlines()[0].strip() if out and "not owned" not in out else None
+
+    def describe(self, name):
+        out = run_cmd(["rpm", "-q", "--qf", "%{SUMMARY}\\n", name], timeout=3)
+        if out and "not installed" not in out:
+            return out.splitlines()[0].strip()
+        if shutil.which("dnf"):
+            return parse_field_description(run_cmd(["dnf", "-q", "info", name], timeout=15), fields=("summary",))
+        return None
+
+
+BACKENDS = [PacmanBackend, DpkgBackend, RpmBackend]
+
+
+def detect_backend(preferred=None):
+    """Pick the package backend. `preferred` (e.g. from settings) wins if usable."""
+    if preferred:
+        for cls in BACKENDS:
+            if cls.name == preferred and shutil.which(cls.command):
+                return cls()
+    for cls in BACKENDS:
+        if shutil.which(cls.command):
+            return cls()
+    return PackageBackend()
 
 
 _flatpak_raw_cache = None
+_flatpak_state = {"failed": False}   # True if 'flatpak list' ran but errored
 
 
 def get_flatpak_ids_raw():
@@ -172,13 +509,43 @@ def get_flatpak_ids_raw():
             stdout=subprocess.PIPE, text=True, check=True, env=SUBPROCESS_ENV
         )
         _flatpak_raw_cache = {x.strip() for x in result.stdout.splitlines() if x.strip()}
-    except (FileNotFoundError, subprocess.CalledProcessError):
+    except FileNotFoundError:
         _flatpak_raw_cache = set()
+    except subprocess.CalledProcessError:
+        _flatpak_raw_cache = set()
+        _flatpak_state["failed"] = True
     return _flatpak_raw_cache
+
+
+def reset_flatpak_cache():
+    global _flatpak_raw_cache
+    _flatpak_raw_cache = None
+    _flatpak_state["failed"] = False
 
 
 def get_flatpaks():
     return {normalize(app) for app in get_flatpak_ids_raw()}
+
+
+_snap_state = {"failed": False}   # True if snap is installed but 'snap list' did not work
+
+
+def get_snaps():
+    """Names of installed snaps (normalized)."""
+    _snap_state["failed"] = False
+    if not shutil.which("snap"):
+        return set()
+    try:
+        result = subprocess.run(["snap", "list"], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                text=True, timeout=15, env=SUBPROCESS_ENV)
+    except (OSError, subprocess.TimeoutExpired):
+        _snap_state["failed"] = True
+        return set()
+    if result.returncode != 0:
+        _snap_state["failed"] = True
+        return set()
+    names = [line.split()[0] for line in result.stdout.splitlines() if line.strip()]
+    return {normalize(n) for n in names if n != "Name"}     # skip the header line
 
 
 def get_folder_size(path):
@@ -221,22 +588,173 @@ def get_installed_commands():
     return cmds
 
 
-def get_desktop_apps():
-    apps = set()
-    desktop_dir = "/usr/share/applications"
-    if os.path.isdir(desktop_dir):
-        for f in os.listdir(desktop_dir):
-            if f.endswith(".desktop"):
-                apps.add(normalize(os.path.splitext(f)[0]))
-    return apps
+# ---------------------------------------------------------
+# Desktop-file index and system directories
+# ---------------------------------------------------------
+# Launchers whose name says nothing about the app they start.
+GENERIC_LAUNCHERS = {
+    "env", "flatpak", "snap", "sh", "bash", "dash", "python", "python3",
+    "wine", "xdg-open", "gtk-launch", "gio", "sudo", "pkexec",
+}
+DESKTOP_KEYS = {"Exec", "TryExec", "StartupWMClass", "Hidden"}
+
+# Directories whose contents are normally removed together with their
+# package. Leftovers happen, so a match only counts if a package owns it.
+SYSTEM_DATA_DIRS = [
+    "/usr/share", "/usr/lib", "/usr/lib64", "/usr/libexec",
+    "/usr/local/share", "/usr/local/lib", "/opt",
+]
+# Config dirs of packages; same rule: a match only counts if a package owns it
+# (removed-but-not-purged packages leave their /etc/<name> behind).
+SYSTEM_CONFIG_DIRS = ["/etc"]
 
 
-def get_aur_packages():
+def xdg_data_home():
+    return os.environ.get("XDG_DATA_HOME") or os.path.join(HOME, ".local", "share")
+
+
+def xdg_application_dirs():
+    """All existing 'applications' dirs: XDG, Flatpak exports, Snap."""
+    bases = [xdg_data_home()]
+    bases += (os.environ.get("XDG_DATA_DIRS") or "/usr/local/share:/usr/share").split(":")
+    bases += [
+        "/var/lib/flatpak/exports/share",
+        os.path.join(HOME, ".local", "share", "flatpak", "exports", "share"),
+        "/var/lib/snapd/desktop",
+    ]
+    seen, result = set(), []
+    for base in bases:
+        if not base:
+            continue
+        d = os.path.join(base, "applications")
+        real = os.path.realpath(d)
+        if real not in seen and os.path.isdir(real):
+            seen.add(real)
+            result.append(d)
+    return result
+
+
+def parse_desktop_entry(path):
+    """Return the interesting keys of the [Desktop Entry] group (unlocalized)."""
+    data = {}
+    in_entry = False
     try:
-        result = subprocess.run(["yay", "-Qq"], stdout=subprocess.PIPE, text=True, check=True, env=SUBPROCESS_ENV)
-        return {normalize(pkg) for pkg in result.stdout.splitlines()}
-    except (FileNotFoundError, subprocess.CalledProcessError):
-        return set()
+        with open(path, encoding="utf-8", errors="replace") as f:
+            for line in f:
+                line = line.strip()
+                if line.startswith("["):
+                    if in_entry:
+                        break
+                    in_entry = (line == "[Desktop Entry]")
+                    continue
+                if in_entry and "=" in line and not line.startswith("#"):
+                    key, _, val = line.partition("=")
+                    key = key.strip()
+                    if key in DESKTOP_KEYS and key not in data:
+                        data[key] = val.strip()
+    except OSError:
+        return {}
+    return data
+
+
+def desktop_exec_binary(exec_line):
+    """First real program of an Exec= line (skips 'env' and VAR=value)."""
+    if not exec_line:
+        return None
+    try:
+        parts = shlex.split(exec_line)
+    except ValueError:
+        parts = exec_line.split()
+    i = 0
+    while i < len(parts) and (parts[i] == "env" or re.match(r"^[A-Za-z_][A-Za-z0-9_]*=", parts[i])):
+        i += 1
+    return parts[i] if i < len(parts) else None
+
+
+def command_exists(binary):
+    if not binary:
+        return False
+    if os.path.isabs(binary):
+        return os.path.exists(binary)
+    return shutil.which(binary) is not None
+
+
+def desktop_tokens(stem, entry, binary):
+    """Names an app may use for its config folder, from its .desktop file."""
+    raw = {stem}
+    if stem.count(".") >= 2:                 # org.gnome.gedit -> gedit
+        raw.add(stem.rsplit(".", 1)[1])
+    # Name= and Icon= are deliberately not used: settings panels and similar
+    # entries put generic words there (e.g. Icon=xorg, Name=Apps).
+    if entry.get("StartupWMClass"):
+        raw.add(entry["StartupWMClass"])
+    if binary:
+        base = os.path.basename(binary)
+        if base not in GENERIC_LAUNCHERS:
+            raw.add(base)
+    return {normalize(t) for t in raw if len(t.strip()) >= 2}
+
+
+def get_desktop_index(dirs=None):
+    """Return (stems, tokens) built from all .desktop files.
+
+    stems  - normalized file names (used for substring matching)
+    tokens - dict: normalized exact name -> .desktop file it came from.
+             Names are the file name, StartupWMClass and the Exec binary
+             (used for exact matching)
+
+    Launchers in the user's own applications dir are only trusted while
+    their program still exists, because uninstalling an app often leaves
+    its launcher behind.
+    """
+    user_real = os.path.realpath(os.path.join(xdg_data_home(), "applications"))
+    stems, tokens = set(), {}
+    for d in (dirs if dirs is not None else xdg_application_dirs()):
+        is_user_dir = os.path.realpath(d) == user_real
+        for dirpath, _, files in os.walk(d):
+            for f in files:
+                if not f.endswith(".desktop"):
+                    continue
+                entry = parse_desktop_entry(os.path.join(dirpath, f))
+                if entry.get("Hidden", "").lower() == "true":
+                    continue
+                binary = desktop_exec_binary(entry.get("TryExec") or entry.get("Exec"))
+                if is_user_dir and not command_exists(binary):
+                    continue
+                stem = os.path.splitext(f)[0]
+                stems.add(normalize(stem))
+                for token in desktop_tokens(stem, entry, binary):
+                    tokens.setdefault(token, f)
+    return stems, tokens
+
+
+def list_dir_names(dirs):
+    """Map normalized sub-directory name -> full path (first directory wins)."""
+    names = {}
+    for d in dirs:
+        try:
+            for entry in os.scandir(d):
+                if entry.is_dir():
+                    names.setdefault(normalize(entry.name), entry.path)
+        except OSError:
+            pass
+    return names
+
+
+KDE_BROWSER_STUB = "org.kde.plasma.browser_integration.json"
+
+
+def is_kde_browser_stub(path):
+    """True for a ~/.var/app/<id> folder that holds nothing but the native-messaging
+    file Plasma Browser Integration creates for every known browser, installed or
+    not. KDE recreates it at every login, so it is not worth listing."""
+    found = False
+    for _, _, files in os.walk(path):
+        for f in files:
+            if f != KDE_BROWSER_STUB:
+                return False
+            found = True
+    return found
 
 
 def prepare_folders():
@@ -251,8 +769,18 @@ def prepare_folders():
 
     for f in os.listdir(HOME):
         full_path = os.path.join(HOME, f)
-        if f.startswith('.') and os.path.isdir(full_path) and f not in ['.config', '.local']:
+        if f.startswith('.') and os.path.isdir(full_path) and f not in ['.config', '.local', '.var']:
             folders.append(full_path)
+
+    # Flatpak app data: one folder per app id in ~/.var/app
+    if os.path.isdir(FLATPAK_DATA_DIR):
+        folders.extend(
+            p for p in (os.path.join(FLATPAK_DATA_DIR, f) for f in os.listdir(FLATPAK_DATA_DIR))
+            if not is_kde_browser_stub(p))
+
+    # Snap app data: one folder per snap in ~/snap
+    if os.path.isdir(SNAP_DATA_DIR):
+        folders.extend(os.path.join(SNAP_DATA_DIR, f) for f in os.listdir(SNAP_DATA_DIR))
 
     return [f for f in folders if os.path.isdir(f) and not is_ignored(f)]
 
@@ -289,6 +817,251 @@ class FolderRow(Adw.ActionRow):
 
 
 # =========================================================
+# SETTINGS DIALOG
+# =========================================================
+class SettingsDialog(Adw.PreferencesDialog):
+    """Edit the ignore list, aliases and the package manager override."""
+
+    def __init__(self, parent):
+        super().__init__(title="Settings")
+        self.parent_win = parent
+        self.changed = False
+        self._ignore_rows = []
+        self._alias_rows = []
+        self.set_content_width(680)
+        self.set_content_height(760)
+        self.set_search_enabled(False)
+
+        self.add(self._build_ignore_page())
+        self.add(self._build_alias_page())
+        self.add(self._build_general_page())
+        self.connect("closed", self._on_closed)
+
+    # ---------- helpers ----------
+    def _toast_msg(self, text):
+        self.add_toast(Adw.Toast(title=text))
+
+    def _commit(self):
+        """Save config.json; remember that a rescan is needed."""
+        try:
+            CONFIG.save()
+        except OSError as e:
+            self._toast_msg(f"Could not save config.json: {e.strerror or e}")
+            return False
+        self.changed = True
+        return True
+
+    @staticmethod
+    def _remove_button(callback):
+        btn = Gtk.Button(icon_name="user-trash-symbolic", valign=Gtk.Align.CENTER,
+                         tooltip_text="Remove")
+        btn.add_css_class("flat")
+        btn.connect("clicked", lambda b: callback())
+        return btn
+
+    def _on_closed(self, *args):
+        if self.changed:
+            self.parent_win.rescan()
+
+    # ---------- ignore list ----------
+    def _build_ignore_page(self):
+        page = Adw.PreferencesPage(title="Ignore list", icon_name="view-conceal-symbolic")
+
+        self.ignore_group = Adw.PreferencesGroup(
+            title="Your ignored folders",
+            description="These folders and everything inside them are skipped by the scan.")
+        self.ignore_entry = Adw.EntryRow(title="Add folder, e.g. ~/.config/my-app")
+        self.ignore_entry.set_show_apply_button(True)
+        self.ignore_entry.connect("apply", self._on_ignore_entry_apply)
+        browse = Gtk.Button(icon_name="folder-open-symbolic", valign=Gtk.Align.CENTER,
+                            tooltip_text="Choose a folder\u2026")
+        browse.add_css_class("flat")
+        browse.connect("clicked", self._on_ignore_browse)
+        self.ignore_entry.add_suffix(browse)
+        self.ignore_group.add(self.ignore_entry)
+        self._refresh_ignore_rows()
+        page.add(self.ignore_group)
+
+        builtin = Adw.PreferencesGroup(
+            title="Built-in ignore list",
+            description="Switch an entry off to have that folder scanned again.")
+        for path in DEFAULT_IGNORED_FOLDERS:
+            row = Adw.SwitchRow(title=GLib.markup_escape_text(collapse_home(path)))
+            row.set_active(path not in CONFIG.disabled_ignores)
+            row.connect("notify::active", self._on_builtin_ignore_toggled, path)
+            builtin.add(row)
+        page.add(builtin)
+
+        protected = Adw.PreferencesGroup(
+            title="Protected",
+            description="Always ignored, to keep keys and passwords safe. This cannot be changed.")
+        for path in PROTECTED_FOLDERS:
+            row = Adw.ActionRow(title=GLib.markup_escape_text(collapse_home(path)))
+            row.add_prefix(Gtk.Image.new_from_icon_name("changes-prevent-symbolic"))
+            protected.add(row)
+        page.add(protected)
+        return page
+
+    def _refresh_ignore_rows(self):
+        for row in self._ignore_rows:
+            self.ignore_group.remove(row)
+        self._ignore_rows = []
+        for path in CONFIG.ignored_folders:
+            row = Adw.ActionRow(title=GLib.markup_escape_text(collapse_home(path)))
+            row.add_suffix(self._remove_button(lambda p=path: self._on_ignore_remove(p)))
+            self.ignore_group.add(row)
+            self._ignore_rows.append(row)
+
+    def _add_ignore_path(self, text):
+        path = expand_home(text) if text.strip() else ""
+        if not path.startswith(HOME + "/"):
+            self._toast_msg("Enter a folder inside your home directory.")
+            return False
+        if is_ignored(path):
+            self._toast_msg("That folder is already ignored.")
+            return False
+        CONFIG.ignored_folders.append(path)
+        if not self._commit():
+            return False
+        self._refresh_ignore_rows()
+        return True
+
+    def _on_ignore_entry_apply(self, entry):
+        if self._add_ignore_path(entry.get_text()):
+            entry.set_text("")
+
+    def _on_ignore_browse(self, button):
+        dialog = Gtk.FileDialog(title="Choose a folder to ignore")
+        dialog.set_initial_folder(Gio.File.new_for_path(HOME))
+        dialog.select_folder(self.parent_win, None, self._on_ignore_browse_done)
+
+    def _on_ignore_browse_done(self, dialog, result):
+        try:
+            folder = dialog.select_folder_finish(result)
+        except GLib.Error:
+            return  # cancelled
+        if folder is not None and folder.get_path():
+            self._add_ignore_path(folder.get_path())
+
+    def _on_ignore_remove(self, path):
+        if path in CONFIG.ignored_folders:
+            CONFIG.ignored_folders.remove(path)
+        if self._commit():
+            self._refresh_ignore_rows()
+
+    def _on_builtin_ignore_toggled(self, row, _pspec, path):
+        if row.get_active():
+            if path in CONFIG.disabled_ignores:
+                CONFIG.disabled_ignores.remove(path)
+        elif path not in CONFIG.disabled_ignores:
+            CONFIG.disabled_ignores.append(path)
+        self._commit()
+
+    # ---------- aliases ----------
+    def _build_alias_page(self):
+        page = Adw.PreferencesPage(title="Aliases", icon_name="insert-link-symbolic")
+
+        self.alias_group = Adw.PreferencesGroup(
+            title="Your aliases",
+            description=(
+                "Some apps keep data in a folder whose name differs from the package or "
+                "command (for example .audacity-data \u2192 audacity). An alias tells "
+                "OrphyCleaner which package or command a folder belongs to."))
+        self.alias_folder_entry = Adw.EntryRow(title="Folder name, exactly as on disk")
+        self.alias_target_entry = Adw.EntryRow(title="Package or command name")
+        self.alias_target_entry.connect("entry-activated", lambda e: self._on_alias_add())
+        add_row = Adw.ActionRow(title="Add alias")
+        add_btn = Gtk.Button(label="Add", valign=Gtk.Align.CENTER)
+        add_btn.add_css_class("suggested-action")
+        add_btn.connect("clicked", lambda b: self._on_alias_add())
+        add_row.add_suffix(add_btn)
+        add_row.set_activatable_widget(add_btn)
+        self.alias_group.add(self.alias_folder_entry)
+        self.alias_group.add(self.alias_target_entry)
+        self.alias_group.add(add_row)
+        self._refresh_alias_rows()
+        page.add(self.alias_group)
+
+        builtin = Adw.PreferencesGroup(
+            title="Built-in aliases",
+            description="Switch an entry off to stop using it.")
+        for folder, target in DEFAULT_ALIASES.items():
+            row = Adw.SwitchRow(title=GLib.markup_escape_text(folder),
+                                subtitle=GLib.markup_escape_text("\u2192 " + target))
+            row.set_active(folder not in CONFIG.disabled_aliases)
+            row.connect("notify::active", self._on_builtin_alias_toggled, folder)
+            builtin.add(row)
+        page.add(builtin)
+        return page
+
+    def _refresh_alias_rows(self):
+        for row in self._alias_rows:
+            self.alias_group.remove(row)
+        self._alias_rows = []
+        for folder, target in CONFIG.aliases.items():
+            row = Adw.ActionRow(title=GLib.markup_escape_text(folder),
+                                subtitle=GLib.markup_escape_text("\u2192 " + target))
+            row.add_suffix(self._remove_button(lambda f=folder: self._on_alias_remove(f)))
+            self.alias_group.add(row)
+            self._alias_rows.append(row)
+
+    def _on_alias_add(self):
+        folder = self.alias_folder_entry.get_text().strip()
+        target = self.alias_target_entry.get_text().strip()
+        if not folder or not target or "/" in folder:
+            self._toast_msg("Enter a folder name (without '/') and a package or command name.")
+            return
+        CONFIG.aliases[folder] = target
+        if self._commit():
+            self.alias_folder_entry.set_text("")
+            self.alias_target_entry.set_text("")
+            self._refresh_alias_rows()
+
+    def _on_alias_remove(self, folder):
+        CONFIG.aliases.pop(folder, None)
+        if self._commit():
+            self._refresh_alias_rows()
+
+    def _on_builtin_alias_toggled(self, row, _pspec, folder):
+        if row.get_active():
+            if folder in CONFIG.disabled_aliases:
+                CONFIG.disabled_aliases.remove(folder)
+        elif folder not in CONFIG.disabled_aliases:
+            CONFIG.disabled_aliases.append(folder)
+        self._commit()
+
+    # ---------- general ----------
+    def _build_general_page(self):
+        page = Adw.PreferencesPage(title="General", icon_name="preferences-system-symbolic")
+
+        group = Adw.PreferencesGroup(
+            title="Package manager",
+            description="Used to find out which applications are installed.")
+        names = [cls.name for cls in BACKENDS]
+        self.backend_row = Adw.ComboRow(
+            title="Package manager", model=Gtk.StringList.new(["Automatic"] + names))
+        detected = self.parent_win.backend.name
+        self.backend_row.set_subtitle(
+            "Detected: " + (detected if detected != "none" else "none found"))
+        current = self.parent_win.settings.get("backend")
+        self.backend_row.set_selected(names.index(current) + 1 if current in names else 0)
+        self.backend_row.connect("notify::selected", self._on_backend_changed)
+        group.add(self.backend_row)
+        page.add(group)
+        return page
+
+    def _on_backend_changed(self, row, _pspec):
+        names = [cls.name for cls in BACKENDS]
+        idx = row.get_selected()
+        if idx == 0:
+            self.parent_win.settings.pop("backend", None)
+        else:
+            self.parent_win.settings["backend"] = names[idx - 1]
+        self.parent_win._save_settings()
+        self.changed = True
+
+
+# =========================================================
 # MAIN APPLICATION WINDOW
 # =========================================================
 class OrphyCleanerWindow(Adw.ApplicationWindow):
@@ -296,6 +1069,7 @@ class OrphyCleanerWindow(Adw.ApplicationWindow):
         super().__init__(application=app, title="OrphyCleaner")
 
         self.settings = self._load_settings()
+        self.backend = detect_backend(self.settings.get("backend"))
         w = self.settings.get("width", 1400)
         h = self.settings.get("height", 830)
         self.set_default_size(w, h)
@@ -313,12 +1087,18 @@ class OrphyCleanerWindow(Adw.ApplicationWindow):
                 self.pkg_descriptions = {}
         except Exception:
             self.pkg_descriptions = {}
+        if (not isinstance(self.pkg_descriptions, dict)
+                or self.pkg_descriptions.get("__version__") != DESCRIPTION_CACHE_VERSION):
+            # cached by an older version of the lookup code, so it may be wrong
+            self.pkg_descriptions = {"__version__": DESCRIPTION_CACHE_VERSION}
 
         self.aur_last_query = {}
         self.aur_backoff_base = 10
         self.aur_backoff_max = 300
 
         self.results = {cat: [] for cat in CATEGORY_STYLES.keys()}
+        self.match_reason = {}          # folder path -> why it was classified
+        self._reason_shown_for = None
         self.current_category = None
         self.kept_file = KEPT_FILE
 
@@ -328,6 +1108,8 @@ class OrphyCleanerWindow(Adw.ApplicationWindow):
         self.folder_row_by_path = {}    # path -> FolderRow currently shown in the list
         self.sizing_in_progress = set()
         self._switching_category = False
+        self._scan_running = True       # the first scan starts at the end of __init__
+        self._rescan_pending = False
 
         self._build_actions()
         self._build_ui()
@@ -379,11 +1161,15 @@ class OrphyCleanerWindow(Adw.ApplicationWindow):
         add("focus-search", lambda: self.search_entry.grab_focus())
         add("open-help", self.open_help)
         add("show-about", self.show_about)
+        add("show-settings", self.show_settings)
+        add("rescan", self.rescan)
 
         app = self.get_application()
         app.set_accels_for_action("win.delete-folder", ["Delete"])
         app.set_accels_for_action("win.open-folder", ["Return"])
         app.set_accels_for_action("win.focus-search", ["<Control>f"])
+        app.set_accels_for_action("win.show-settings", ["<Control>comma"])
+        app.set_accels_for_action("win.rescan", ["F5", "<Control>r"])
 
     # =========================================================
     # UI CONSTRUCTION
@@ -395,6 +1181,8 @@ class OrphyCleanerWindow(Adw.ApplicationWindow):
         header.set_title_widget(title_widget)
 
         menu_model = Gio.Menu()
+        menu_model.append("Rescan", "win.rescan")
+        menu_model.append("Settings", "win.show-settings")
         menu_model.append("Help", "win.open-help")
         menu_model.append("About OrphyCleaner", "win.show-about")
         menu_button = Gtk.MenuButton(icon_name="open-menu-symbolic", tooltip_text="Main Menu")
@@ -613,19 +1401,29 @@ class OrphyCleanerWindow(Adw.ApplicationWindow):
     # BACKGROUND STARTUP
     # =========================================================
     def _load_system_data_thread(self):
-        installed_pkgs = get_installed_packages()
-        installed_aur = get_aur_packages()
+        raw_pkgs = self.backend.list_installed()
+        installed_pkgs = {normalize(pkg) for pkg in raw_pkgs}
+        pkg_raw = {}                      # normalized name -> real package name
+        for pkg in sorted(raw_pkgs):
+            pkg_raw.setdefault(normalize(pkg), pkg)
         installed_flatpaks = get_flatpaks()
+        installed_snaps = get_snaps()
         installed_cmds = get_installed_commands()
-        desktop_apps = get_desktop_apps()
+        desktop_apps, desktop_tokens_set = get_desktop_index()
+        system_dirs = list_dir_names(SYSTEM_DATA_DIRS)
+        etc_dirs = list_dir_names(SYSTEM_CONFIG_DIRS)
         appimages = get_appimages()
 
         def apply():
             self.installed_pkgs = installed_pkgs
-            self.installed_aur = installed_aur
+            self.pkg_raw = pkg_raw
             self.installed_flatpaks = installed_flatpaks
+            self.installed_snaps = installed_snaps
             self.installed_cmds = installed_cmds
             self.desktop_apps = desktop_apps
+            self.desktop_tokens = desktop_tokens_set
+            self.system_dirs = system_dirs
+            self.etc_dirs = etc_dirs
             self.appimages = appimages
 
             self.load_kept_folders()
@@ -648,22 +1446,77 @@ class OrphyCleanerWindow(Adw.ApplicationWindow):
 
     def _classify(self, folder):
         base = os.path.basename(folder)
-        name = ALIAS_MAP.get(base, normalize(base.lstrip('.')))
+        name = CONFIG.alias_map.get(base, normalize(base.lstrip('.')))
 
-        if name in self.installed_pkgs:
-            return "Installed (package match)"
-        elif name in self.installed_cmds:
-            return "Installed (executable found)"
-        elif any(name in app for app in self.installed_flatpaks):
-            return "Installed (Flatpak)"
-        elif any(name in app for app in self.desktop_apps):
-            return "Installed (desktop file match)"
-        elif any(name in app for app in self.appimages):
-            return "Installed (AppImage)"
-        elif any(name in pkg for pkg in self.installed_pkgs):
-            return "Maybe Installed (partial package match)"
+        if os.path.dirname(folder) == FLATPAK_DATA_DIR:
+            cat, why = self._classify_flatpak_data(name)
+        elif os.path.dirname(folder) == SNAP_DATA_DIR:
+            cat, why = self._classify_snap_data(name)
         else:
-            return "Orphaned"
+            cat, why = self._classify_name(name)
+        self.match_reason[folder] = why
+        return cat
+
+    def _classify_name(self, name):
+        """Return (category, human-readable reason) for a normalized name."""
+        if name in self.installed_pkgs:
+            return "Installed", f"package '{name}'"
+        if name in self.installed_snaps:
+            return "Installed", f"Snap '{name}'"
+        if name in self.installed_cmds:
+            return "Installed", f"executable '{name}' in PATH"
+        app = next((a for a in self.installed_flatpaks if name in a), None)
+        if app:
+            return "Installed", f"Flatpak app '{app}'"
+        app = next((a for a in self.appimages if name in a), None)
+        if app:
+            return "Installed", f"AppImage '{app}'"
+        source = self.desktop_tokens.get(name)
+        if source:
+            return "Installed", f"'{name}' found in {source}"
+        app = next((a for a in self.desktop_apps if name in a), None)
+        if app:
+            return "Installed", f"part of desktop file '{app}'"
+
+        leftovers = []
+        for table, in_package_area in ((self.system_dirs, True), (self.etc_dirs, False)):
+            path = table.get(name)
+            if path is None:
+                continue
+            owned = self.backend.owns(path)
+            if owned:
+                return "Installed", f"{path} (owned by a package)"
+            if owned is None:
+                # ownership cannot be checked: trust /usr/share, /usr/lib, ... but not /etc
+                if in_package_area:
+                    return "Installed", path
+                continue
+            if path.startswith(("/opt/", "/usr/local/")):
+                return "Installed", f"{path} (installed manually, not by a package)"
+            leftovers.append(path)
+
+        pkg = next((p for p in self.installed_pkgs if name in p), None)
+        if pkg:
+            return "Maybe Installed", f"part of package '{pkg}'"
+        if leftovers:
+            return "Orphaned", "no match found (ignored unowned leftover: " + ", ".join(leftovers) + ")"
+        return "Orphaned", "no match found"
+
+    def _classify_flatpak_data(self, name):
+        """~/.var/app/<app-id> belongs to exactly one Flatpak app."""
+        if name in self.installed_flatpaks:
+            return "Installed", f"Flatpak app '{name}' is installed"
+        if _flatpak_state["failed"]:
+            return "Installed", "could not verify: 'flatpak list' failed"
+        return "Orphaned", "this Flatpak app is not installed"
+
+    def _classify_snap_data(self, name):
+        """~/snap/<snap-name> belongs to exactly one snap."""
+        if name in self.installed_snaps:
+            return "Installed", f"Snap '{name}' is installed"
+        if _snap_state["failed"]:
+            return "Installed", "could not verify: 'snap list' failed"
+        return "Orphaned", "this snap is not installed"
 
     def _scan_thread(self):
         total = len(self.folders_to_scan)
@@ -682,10 +1535,24 @@ class OrphyCleanerWindow(Adw.ApplicationWindow):
         return False
 
     def _on_scan_complete(self):
+        self._scan_running = False
         for cat in CATEGORY_ORDER:
             self._refresh_category_count(cat)
         self.stack.set_visible_child_name("main")
         self.show_category("Orphaned")
+        if self.backend.name == "none":
+            self._toast(
+                "No supported package manager found (pacman, dpkg, rpm). "
+                "Results are unreliable \u2013 do not delete anything based on them.",
+                timeout=0,
+            )
+        if CONFIG.load_error:
+            self._toast(
+                "config.json was invalid and has been moved to config.json.broken: "
+                + CONFIG.load_error, timeout=10)
+            CONFIG.load_error = None
+        if self._rescan_pending:
+            self.rescan()
         return False
 
     # =========================================================
@@ -715,11 +1582,7 @@ class OrphyCleanerWindow(Adw.ApplicationWindow):
         selected_row = self.folder_list.get_selected_row()
         selected_path = selected_row.item.path if selected_row is not None else None
 
-        child = self.folder_list.get_first_child()
-        while child is not None:
-            nxt = child.get_next_sibling()
-            self.folder_list.remove(child)
-            child = nxt
+        self.folder_list.remove_all()
         self.folder_row_by_path = {}
 
         target_row = self.category_rows.get(category)
@@ -794,7 +1657,14 @@ class OrphyCleanerWindow(Adw.ApplicationWindow):
         return False
 
     def _on_folder_selected(self, listbox, row):
-        pass  # selection tracked via listbox.get_selected_row() when needed
+        # Show why the folder was classified. Skip when the same folder is
+        # re-selected after a list refresh, so a loaded description stays.
+        if row is None or row.item.path == self._reason_shown_for:
+            return
+        self._reason_shown_for = row.item.path
+        why = self.match_reason.get(row.item.path)
+        if why:
+            self.desc_label.set_label(f"Match: {why}")
 
     def _listbox_rows(self, listbox):
         rows = []
@@ -836,63 +1706,10 @@ class OrphyCleanerWindow(Adw.ApplicationWindow):
     # Tkinter version; only the thread -> UI hand-off changed)
     # =========================================================
     def _run_cmd(self, cmd, timeout=5):
-        try:
-            result = subprocess.run(
-                cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
-                text=True, timeout=timeout, env=SUBPROCESS_ENV
-            )
-            return result.stdout.strip()
-        except subprocess.TimeoutExpired:
-            return ""
-        except Exception:
-            return ""
+        return run_cmd(cmd, timeout)
 
     def _parse_desc_from_qi_or_si(self, text):
-        if not text:
-            return None
-        for line in text.splitlines():
-            if ":" in line:
-                label, val = line.split(":", 1)
-                lab = label.strip().lower()
-                if "description" in lab or "popis" in lab:
-                    return val.strip()
-        return None
-
-    def _parse_desc_from_ss(self, text, wanted_name):
-        if not text:
-            return None
-        lines = text.splitlines()
-        wanted_name = wanted_name.strip().lower()
-        for i, line in enumerate(lines):
-            line = line.strip("\n")
-            if not line or line.startswith("==>") or "matches found" in line.lower():
-                continue
-            if re.search(r"/" + re.escape(wanted_name) + r"\b", line.lower()):
-                if i + 1 < len(lines):
-                    nxt = lines[i + 1]
-                    if nxt.startswith("    ") or nxt.startswith("\t"):
-                        return nxt.strip()
-        for line in lines:
-            if line.startswith("    ") or line.startswith("\t"):
-                val = line.strip()
-                if val and "matches found" not in val.lower():
-                    return val
-        return None
-
-    def _search_pacman(self, name):
-        out = self._run_cmd(["pacman", "-Qi", name], timeout=2)
-        desc = self._parse_desc_from_qi_or_si(out)
-        if desc:
-            return desc
-        out = self._run_cmd(["pacman", "-Si", name], timeout=8)
-        desc = self._parse_desc_from_qi_or_si(out)
-        if desc:
-            return desc
-        out = self._run_cmd(["pacman", "-Ss", f"^{name}$"], timeout=8)
-        desc = self._parse_desc_from_ss(out, name)
-        if desc:
-            return desc
-        return None
+        return parse_field_description(text)
 
     def _search_aur(self, pkg_name):
         cache_key = f"aur:{pkg_name}"
@@ -945,6 +1762,54 @@ class OrphyCleanerWindow(Adw.ApplicationWindow):
         self.pkg_descriptions[cache_key] = "<not found>"
         return None
 
+    def _description_sources(self):
+        """(cache-prefix, search function) pairs, tried in order."""
+        sources = []
+        if self.backend.name != "none":
+            sources.append((self.backend.name, self.backend.describe))
+            sources.append(("owner", self._describe_command_owner))
+        if self.backend.name == "pacman":
+            sources.append(("aur", self._search_aur))
+        if shutil.which("snap"):
+            sources.append(("snap", self._search_snap))
+        sources.append(("flatpak", self._search_flatpak))
+        return sources
+
+    def _search_snap(self, name):
+        """Summary of a snap from `snap info` (installed snaps and the store)."""
+        if not re.fullmatch(r"[a-z0-9][a-z0-9-]*", name):
+            return None
+        for line in run_cmd(["snap", "info", name], timeout=10).splitlines():
+            if line.startswith("summary:"):
+                return line.split(":", 1)[1].strip() or None
+        return None
+
+    def _describe_command_owner(self, name):
+        """Describe the package that owns the executable `name` found in PATH."""
+        exe = shutil.which(name)
+        if not exe:
+            return None
+        for path in dict.fromkeys((exe, os.path.realpath(exe))):   # also follow symlinks
+            pkg = self.backend.owner(path)
+            if pkg:
+                desc = self.backend.describe(pkg)
+                if desc:
+                    return desc if pkg == name else f"{desc} (package {pkg})"
+        return None
+
+    def _child_candidates(self, folder_path):
+        """Sub-folders that are known apps, e.g. ~/.mozilla/firefox -> "firefox"."""
+        names = []
+        try:
+            for entry in sorted(os.scandir(folder_path), key=lambda e: e.name):
+                if entry.is_dir(follow_symlinks=False):
+                    n = entry.name.strip().lower().replace(" ", "-")
+                    if len(n) >= 2 and (normalize(n) in self.installed_pkgs or n in self.installed_cmds):
+                        names.append(n)
+        except OSError:
+            pass
+        return names[:5]
+
     def _flatpak_installed_ids(self):
         return get_flatpak_ids_raw()
 
@@ -988,13 +1853,6 @@ class OrphyCleanerWindow(Adw.ApplicationWindow):
                 if nm_l == target or app_last == target or (appid and appid.lower() == target):
                     self.pkg_descriptions[cache_key] = desc or nm
                     return desc or nm
-            for line in out.splitlines():
-                cols = [c.strip() for c in line.split("\t")]
-                if len(cols) >= 2:
-                    nm, appid = cols[0].lower(), cols[1].lower()
-                    if target in nm or target in appid:
-                        self.pkg_descriptions[cache_key] = cols[2] if len(cols) > 2 else cols[0]
-                        return self.pkg_descriptions[cache_key]
 
         self.pkg_descriptions[cache_key] = "<not found>"
         return None
@@ -1014,8 +1872,8 @@ class OrphyCleanerWindow(Adw.ApplicationWindow):
         cand.add(base)
         if base.startswith("."):
             cand.add(base.lstrip("."))
-        if base in ALIAS_MAP:
-            cand.add(ALIAS_MAP[base])
+        if base in CONFIG.alias_map:
+            cand.add(CONFIG.alias_map[base])
 
         norm = set()
         for c in cand:
@@ -1041,32 +1899,49 @@ class OrphyCleanerWindow(Adw.ApplicationWindow):
         GLib.idle_add(self._update_desc_label, "Loading description\u2026")
 
         candidates = self._derive_name_candidates(folder_path)
-        best_desc = None
-        best_name = None
+        sources = self._description_sources()
 
-        for cand in candidates:
-            for source, search_func in [
-                ("pacman", self._search_pacman),
-                ("aur", self._search_aur),
-                ("flatpak", self._search_flatpak),
-            ]:
-                cache_key = f"{source}:{cand}"
-                cached = self.pkg_descriptions.get(cache_key)
-                if cached and cached != "<not found>":
-                    best_desc, best_name = cached, cand
-                    break
-
-                GLib.idle_add(self._update_desc_label, f"Searching {source.upper()} for {cand}\u2026")
-                desc = search_func(cand)
-                if desc:
-                    best_desc, best_name = desc, cand
-                    self.pkg_descriptions[cache_key] = desc
-                    break
-                else:
+        def search(names):
+            for cand in names:
+                ordered = sources
+                if normalize(cand) in self.installed_snaps:     # installed as a snap: ask snap first
+                    ordered = sorted(sources, key=lambda s: s[0] != "snap")
+                for source, search_func in ordered:
+                    cache_key = f"{source}:{cand}"
+                    cached = self.pkg_descriptions.get(cache_key)
+                    if cached and cached != "<not found>":
+                        return cand, cached
+                    GLib.idle_add(self._update_desc_label, f"Searching {source.upper()} for {cand}\u2026")
+                    desc = search_func(cand)
+                    if desc and desc != "(no description available)":
+                        self.pkg_descriptions[cache_key] = desc
+                        return cand, desc
                     self.pkg_descriptions[cache_key] = "<not found>"
+            return None, None
 
-            if best_desc:
-                break
+        best_name, best_desc = search(candidates)
+        children = []
+        if not best_desc:
+            # e.g. ~/.mozilla contains a "firefox" folder: describe that app instead
+            children = self._child_candidates(folder_path)
+            best_name, best_desc = search(children)
+
+        if not best_desc and self.backend.name != "none":
+            # Package names are often decorated (-common, -core, -esr, ...): describe
+            # the closest installed package whose name contains the folder name.
+            for cand in children + candidates:
+                if len(cand) < 3:
+                    continue
+                for pkg in sorted((p for p in self.installed_pkgs if cand in p), key=len)[:3]:
+                    raw = self.pkg_raw.get(pkg, pkg)
+                    GLib.idle_add(self._update_desc_label,
+                                  f"Searching {self.backend.name.upper()} for {raw}\u2026")
+                    desc = self.backend.describe(raw)
+                    if desc:
+                        best_desc, best_name = desc, raw
+                        break
+                if best_desc:
+                    break
 
         if not best_desc:
             best_name = candidates[0] if candidates else "(unknown)"
@@ -1084,8 +1959,8 @@ class OrphyCleanerWindow(Adw.ApplicationWindow):
     # =========================================================
     # ACTION HANDLERS
     # =========================================================
-    def _toast(self, text):
-        self.toast_overlay.add_toast(Adw.Toast(title=text, timeout=4))
+    def _toast(self, text, timeout=4):
+        self.toast_overlay.add_toast(Adw.Toast(title=text, timeout=timeout))
 
     def move_folder_between_categories(self, src_category, dst_category):
         if self.current_category != src_category:
@@ -1159,9 +2034,29 @@ class OrphyCleanerWindow(Adw.ApplicationWindow):
         except GLib.Error as e:
             self._toast(f"Could not open link: {e.message}")
 
+    def show_settings(self):
+        SettingsDialog(self).present(self)
+
+    def rescan(self):
+        """Scan again with the current settings and the current package state."""
+        if self._scan_running:
+            self._rescan_pending = True    # run again as soon as this scan ends
+            return
+        self._scan_running = True
+        self._rescan_pending = False
+        reset_flatpak_cache()
+        self.backend = detect_backend(self.settings.get("backend"))
+        self.results = {cat: [] for cat in CATEGORY_STYLES.keys()}
+        self.match_reason = {}
+        self._reason_shown_for = None
+        self.folders_to_scan = prepare_folders()
+        self.scan_progress_bar.set_fraction(0)
+        self.scan_status_label.set_label("Loading installed package data\u2026")
+        self.stack.set_visible_child_name("scanning")
+        threading.Thread(target=self._load_system_data_thread, daemon=True).start()
+
     def show_about(self):
-        about = Adw.AboutWindow(
-            transient_for=self,
+        about = Adw.AboutDialog(
             application_name="OrphyCleaner",
             application_icon="folder-symbolic",
             version=__version__,
@@ -1176,7 +2071,7 @@ class OrphyCleanerWindow(Adw.ApplicationWindow):
                 "to uninstalled or unused applications."
             ),
         )
-        about.present()
+        about.present(self)
 
     def delete_folder(self):
         item = self._selected_item()
@@ -1195,16 +2090,14 @@ class OrphyCleanerWindow(Adw.ApplicationWindow):
             f"Trash is not available.\n\nAre you sure you want to permanently delete this folder?\n\n{folder}"
         )
 
-        dialog = Adw.MessageDialog(
-            transient_for=self, heading=heading, body=body,
-        )
+        dialog = Adw.AlertDialog(heading=heading, body=body)
         dialog.add_response("cancel", "Cancel")
         dialog.add_response("delete", "Delete")
         dialog.set_response_appearance("delete", Adw.ResponseAppearance.DESTRUCTIVE)
         dialog.set_default_response("cancel")
         dialog.set_close_response("cancel")
         dialog.connect("response", self._on_delete_confirmed, folder, has_trash)
-        dialog.present()
+        dialog.present(self)
 
     def _on_delete_confirmed(self, dialog, response, folder, has_trash):
         if response != "delete":
