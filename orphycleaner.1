@@ -1,0 +1,59 @@
+.TH ORPHYCLEANER 1 "November 2026" "OrphyCleaner" "User Commands"
+.SH NAME
+orphycleaner \- find folders left behind by uninstalled applications
+.SH SYNOPSIS
+.B orphycleaner
+.SH DESCRIPTION
+.B OrphyCleaner
+is a graphical program that scans your home directory for configuration and
+data folders left behind by applications that are no longer installed.
+.PP
+It compares every folder with what is installed on the system (package
+manager, Flatpak, Snap, AppImage, desktop files and programs in the
+.BR PATH )
+and sorts the folders into four lists:
+.TP
+.B Installed
+the folder belongs to an installed application.
+.TP
+.B Maybe Installed
+the folder name only partly matches an installed package.
+.TP
+.B Orphaned
+no installed application was found. Only these folders can be deleted.
+.TP
+.B Kept
+folders you marked to keep.
+.PP
+The "Match" line in the right-hand panel tells why a folder is in its list.
+Deleting a folder moves it to the Trash with
+.BR "gio trash" ;
+if
+.B gio
+is not available, the folder is deleted permanently and the dialog says so.
+.PP
+The result is a good guess, not a guarantee. Check a folder before you delete it.
+.SH FILES
+The files are kept in the XDG directories; the usual locations are:
+.TP
+.I ~/.local/share/orphycleaner/config.json
+ignore list and aliases (changed in Settings)
+.TP
+.I ~/.local/share/orphycleaner/settings.json
+window size and package manager choice
+.TP
+.I ~/.local/share/orphycleaner/kept_folders.txt
+the folders on the Kept list
+.TP
+.I ~/.cache/orphycleaner/orphycleaner_pkg_cache.json
+cache of application descriptions
+.SH SEE ALSO
+.BR gio (1)
+.SH BUGS
+Report problems, with the "Match" line of the folder, at
+.UR https://github.com/dodog/orphycleaner/issues
+.UE .
+.SH AUTHOR
+Jozef Gaal
+.SH COPYRIGHT
+Licensed under the GNU Affero General Public License, version 3 or later.
