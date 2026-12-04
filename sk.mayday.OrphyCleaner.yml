@@ -1,0 +1,61 @@
+# Flatpak manifest for OrphyCleaner.
+#
+# Build, install and run (from the folder that contains this file):
+#   flatpak-builder --user --install --force-clean build-dir sk.mayday.OrphyCleaner.yml
+#   flatpak run sk.mayday.OrphyCleaner
+#
+# Single-file bundle for a GitHub release:
+#   flatpak-builder --repo=repo --force-clean build-dir sk.mayday.OrphyCleaner.yml
+#   flatpak build-bundle repo OrphyCleaner.flatpak sk.mayday.OrphyCleaner
+#
+# For Flathub the "dir" source below has to become a "git" source with a tag
+# and commit of a published release.
+id: sk.mayday.OrphyCleaner
+runtime: org.gnome.Platform
+runtime-version: '50'
+sdk: org.gnome.Sdk
+command: orphycleaner
+
+finish-args:
+  # Window system access (GTK 4 / libadwaita; Wayland first, X11 as fallback).
+  - --share=ipc
+  - --socket=wayland
+  - --socket=fallback-x11
+  - --device=dri
+
+  # OrphyCleaner has to look at the real system, not at the sandbox:
+  #
+  # - It scans your home directory for leftover folders. Read-only is enough,
+  #   moving folders to the Trash is done on the host (see below).
+  - --filesystem=home:ro
+  # - It reads the host's /usr (installed applications, .desktop files) and the
+  #   host's /etc (which package owns a configuration folder). They appear under
+  #   /run/host. host-os covers /usr and the libraries, but only a tiny part of
+  #   /etc, so host-etc is needed as well.
+  - --filesystem=host-os:ro
+  - --filesystem=host-etc:ro
+  # - It asks the host's package manager (pacman, dpkg, rpm), `flatpak list`,
+  #   `snap list` and `gio trash` through `flatpak-spawn --host`. Without this
+  #   permission the program refuses to scan, because the results would be wrong.
+  - --talk-name=org.freedesktop.Flatpak
+
+modules:
+  - name: orphycleaner
+    buildsystem: simple
+    build-commands:
+      - install -Dm755 orphycleaner.py /app/bin/orphycleaner
+      - install -Dm644 sk.mayday.OrphyCleaner.desktop /app/share/applications/sk.mayday.OrphyCleaner.desktop
+      - install -Dm644 sk.mayday.OrphyCleaner.metainfo.xml /app/share/metainfo/sk.mayday.OrphyCleaner.metainfo.xml
+      - install -Dm644 icons/sk.mayday.OrphyCleaner.svg /app/share/icons/hicolor/scalable/apps/sk.mayday.OrphyCleaner.svg
+      - install -Dm644 icons/48x48.png /app/share/icons/hicolor/48x48/apps/sk.mayday.OrphyCleaner.png
+      - install -Dm644 icons/64x64.png /app/share/icons/hicolor/64x64/apps/sk.mayday.OrphyCleaner.png
+      - install -Dm644 icons/256x256.png /app/share/icons/hicolor/256x256/apps/sk.mayday.OrphyCleaner.png
+    sources:
+      - type: dir
+        path: .
+        skip:
+          - .git
+          - .flatpak-builder
+          - build-dir
+          - repo
+          - flatpak-testversion
