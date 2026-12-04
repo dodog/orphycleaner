@@ -1,6 +1,6 @@
 __pycache__/
 *.pyc
-
+/assets/
 # package build output (AUR, Flatpak, deb)
 *.tar.*
 *.pkg.tar.*
