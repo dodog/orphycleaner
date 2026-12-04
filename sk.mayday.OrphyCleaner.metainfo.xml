@@ -1,0 +1,87 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<component type="desktop-application">
+  <id>sk.mayday.OrphyCleaner</id>
+
+  <metadata_license>CC0-1.0</metadata_license>
+  <project_license>AGPL-3.0-or-later</project_license>
+
+  <name>OrphyCleaner</name>
+  <summary>Find folders left behind by uninstalled applications</summary>
+  <developer id="sk.mayday">
+    <name>Jozef Gaal</name>
+  </developer>
+
+  <description>
+    <p>
+      Over time your home folder collects configuration and data folders from
+      applications you tried out and later removed. OrphyCleaner scans your home
+      folder and shows which of these folders no longer belong to any installed
+      application, so you can review them and move them to the Trash.
+    </p>
+    <p>
+      The results are sorted into four lists: Installed, Maybe Installed,
+      Orphaned and Kept. For every folder the program shows why it was put into
+      its list, for example which package, executable, Flatpak, Snap or desktop
+      file it matched.
+    </p>
+    <ul>
+      <li>Recognises applications from the system package manager (pacman, dpkg and rpm), Flatpak, Snap, AppImage, desktop files and programs in your PATH</li>
+      <li>Finds leftover data of uninstalled Flatpak and Snap applications</li>
+      <li>Shows folder sizes and a short description of the application a folder belongs to</li>
+      <li>Keep list, ignore list and aliases for folders whose name differs from the application</li>
+      <li>Folders are moved to the Trash only after you confirm</li>
+    </ul>
+    <p>
+      The result is a good guess, not a guarantee. Check a folder before you
+      delete it and keep a backup of anything important.
+    </p>
+    <p>
+      The Flatpak version needs permission to run commands on the host system,
+      because it has to ask the host which applications are installed. Without
+      this permission it refuses to scan.
+    </p>
+  </description>
+
+  <launchable type="desktop-id">sk.mayday.OrphyCleaner.desktop</launchable>
+
+  <url type="homepage">https://orphycleaner.mayday.sk</url>
+  <url type="bugtracker">https://github.com/dodog/orphycleaner/issues</url>
+  <url type="vcs-browser">https://github.com/dodog/orphycleaner</url>
+
+  <screenshots>
+    <screenshot type="default">
+      <image>https://raw.githubusercontent.com/dodog/orphycleaner/main/screenshots/main.png</image>
+      <caption>Orphaned folders with the reason why each one was found</caption>
+    </screenshot>
+  </screenshots>
+
+  <keywords>
+    <keyword>orphan</keyword>
+    <keyword>cleaner</keyword>
+    <keyword>config</keyword>
+    <keyword>leftover</keyword>
+    <keyword>uninstall</keyword>
+  </keywords>
+
+  <supports>
+    <control>pointing</control>
+    <control>keyboard</control>
+  </supports>
+
+  <content_rating type="oars-1.1" />
+
+  <releases>
+    <release version="2.1.0" date="2026-11-29">
+      <description>
+        <p>First public release.</p>
+        <ul>
+          <li>Works on Arch (pacman), Debian and Ubuntu (dpkg) and Fedora (rpm) based systems</li>
+          <li>Detects Flatpak, Snap and AppImage applications and their leftover data</li>
+          <li>Four simple lists with the reason for every result</li>
+          <li>Settings for the ignore list, aliases and the package manager</li>
+          <li>Can run as a Flatpak</li>
+        </ul>
+      </description>
+    </release>
+  </releases>
+</component>
