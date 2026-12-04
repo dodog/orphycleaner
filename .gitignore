@@ -1,4 +1,15 @@
+__pycache__/
+*.pyc
+
+# package build output (AUR, Flatpak, deb)
 *.tar.*
 *.pkg.tar.*
 src/
 pkg/
+.flatpak-builder/
+build-dir/
+repo/
+*.flatpak
+build-deb/
+dist/
+*.deb    
